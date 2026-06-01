@@ -1,0 +1,14 @@
+# Miscellaneous
+*.log
+.DS_Store
+.idea/
+.vscode/
+
+# Python / Backend
+**/__pycache__/
+**/*.pyc
+.env
+venv/
+
+# Flutter sub-project build/tool folders are covered by mobile_app/.gitignore,
+# but we can add them here for safety if git status shows them.
