@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'dart:async';
+import 'dart:convert';
+import 'package:uuid/uuid.dart';
 import 'attendance_screen.dart';
 import 'student_profile_screen.dart';
 import 'assessment_screen.dart';
@@ -30,6 +32,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   int _attendanceMarkedToday = 0;
   String _selectedLangFilter = 'All';
   String _studentSearchQuery = '';
+
+  List<Map<String, dynamic>> _awaitingFeedback = [];
+  int _pendingFeedbackCount = 0;
 
   @override
   void initState() {
@@ -83,14 +88,79 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       if (row['risk_level'] == 'MEDIUM') med++;
     }
 
+    // 4. Fetch pending feedback interventions (status = 'tried' and tried_at >= 3 days ago)
+    final recommendations = await db.query('recommendations', where: 'status = ?', whereArgs: ['tried']);
+    final now = DateTime.now();
+    final List<Map<String, dynamic>> pendingFeedback = [];
+    for (var rec in recommendations) {
+      final triedAtStr = rec['tried_at']?.toString();
+      if (triedAtStr != null) {
+        final triedAt = DateTime.tryParse(triedAtStr);
+        if (triedAt != null) {
+          final diff = now.difference(triedAt);
+          if (diff.inDays >= 3) {
+            final studentId = rec['student_id'];
+            final activityId = rec['activity_id'];
+            
+            final students = await db.query('students', where: 'student_id = ?', whereArgs: [studentId]);
+            final activities = await db.query('activity_library', where: 'activity_id = ?', whereArgs: [activityId]);
+            
+            final studentName = students.isNotEmpty ? students.first['name'] : 'Unknown Student';
+            final activityTitle = activities.isNotEmpty ? activities.first['title'] : 'Activity';
+            
+            pendingFeedback.add({
+              ...rec,
+              'student_name': studentName,
+              'activity_title': activityTitle,
+            });
+          }
+        }
+      }
+    }
+
     if (mounted) {
       setState(() {
         _pendingSyncCount = pendingCount;
         _attendanceMarkedToday = attCount;
         _highRiskCount = high;
         _medRiskCount = med;
+        _awaitingFeedback = pendingFeedback;
+        _pendingFeedbackCount = pendingFeedback.length;
       });
     }
+  }
+
+  Future<void> _submitFeedback(String recId, String outcomeStatus, String outcomeLabel) async {
+    final db = await ref.read(databaseProvider);
+    
+    await db.update(
+      'recommendations',
+      {
+        'status': outcomeStatus,
+        'outcome': outcomeLabel,
+      },
+      where: 'recommendation_id = ?',
+      whereArgs: [recId],
+    );
+    
+    // Sync queue record
+    await db.insert('sync_queue', {
+      'sync_id': const Uuid().v4(),
+      'table_name': 'recommendations',
+      'record_id': recId,
+      'operation': 'UPDATE',
+      'payload': jsonEncode({
+        'recommendation_id': recId,
+        'status': outcomeStatus,
+        'outcome': outcomeLabel,
+      }),
+      'created_at': DateTime.now().toIso8601String()
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Feedback saved: $outcomeLabel')),
+    );
+    _refreshAll();
   }
 
   void _refreshAll() {
@@ -203,11 +273,108 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
+  Widget _buildInterventionsFeedbackCard(BuildContext context) {
+    return Card(
+      elevation: 4,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: Color(0xFFF39C12), width: 1.5),
+      ),
+      color: const Color(0xFFFEF5E7),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.feedback, color: Color(0xFFD35400)),
+                const SizedBox(width: 8),
+                Text(
+                  '$_pendingFeedbackCount interventions awaiting feedback',
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Color(0xFFD35400)),
+                ),
+              ],
+            ),
+            const Divider(color: Color(0xFFF39C12)),
+            const SizedBox(height: 8),
+            ..._awaitingFeedback.map((rec) {
+              return Card(
+                elevation: 0,
+                color: Colors.white.withOpacity(0.9),
+                margin: const EdgeInsets.only(bottom: 12),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Did the "${rec['activity_title']}" activity help ${rec['student_name']}?',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Color(0xFF1B2A4A)),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceAround,
+                        children: [
+                          ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF2ECC71),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            icon: const Icon(Icons.check_circle_outline, size: 14),
+                            label: const Text('Yes, improved', style: TextStyle(fontSize: 11)),
+                            onPressed: () => _submitFeedback(rec['recommendation_id'], 'resolved', 'helped'),
+                          ),
+                          ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFFF39C12),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            icon: const Icon(Icons.info_outline, size: 14),
+                            label: const Text('Partially', style: TextStyle(fontSize: 11)),
+                            onPressed: () => _submitFeedback(rec['recommendation_id'], 'partially_resolved', 'partly'),
+                          ),
+                          ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFFE74C3C),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            icon: const Icon(Icons.cancel_outlined, size: 14),
+                            label: const Text('Not yet', style: TextStyle(fontSize: 11)),
+                            onPressed: () => _submitFeedback(rec['recommendation_id'], 'not_resolved', 'did_not_help'),
+                          ),
+                        ],
+                      )
+                    ],
+                  ),
+                ),
+              );
+            }).toList()
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildHomeTab(BuildContext context, List<Map<String, dynamic>> students, String lang) {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         _buildDynamicSummaryCard(context, students.length),
+        if (_pendingFeedbackCount > 0) ...[
+          const SizedBox(height: 16),
+          _buildInterventionsFeedbackCard(context),
+        ],
         const SizedBox(height: 24),
         const Text(
           'Struggling / At-Risk Students Today',
@@ -340,6 +507,125 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
+  Widget _buildGapAnalysisCard(List<Map<String, dynamic>> assessments, dynamic db) {
+    return FutureBuilder<List<Map<String, dynamic>>>(
+      future: () async {
+        final List<Map<String, dynamic>> results = [];
+        for (var a in assessments) {
+          final scores = await db.query('assessment_scores', where: 'assessment_id = ?', whereArgs: [a['assessment_id']]);
+          int totalStudents = scores.length;
+          int strugglingStudents = 0;
+          double totalMarks = (a['total_marks'] as num).toDouble();
+          for (var s in scores) {
+            double obtained = (s['marks_obtained'] as num).toDouble();
+            if (totalMarks > 0 && (obtained / totalMarks) < 0.50) {
+              strugglingStudents++;
+            }
+          }
+          double strugglingPct = totalStudents > 0 ? (strugglingStudents / totalStudents) * 100 : 0.0;
+          results.add({
+            'title': a['title'] ?? 'Assessment',
+            'struggling_count': strugglingStudents,
+            'total_count': totalStudents,
+            'struggling_pct': strugglingPct,
+          });
+        }
+        return results;
+      }(),
+      builder: (context, snapshot) {
+        if (!snapshot.hasData) return const SizedBox.shrink();
+        final data = snapshot.data!;
+        
+        final warnings = data.where((item) => item['struggling_pct'] >= 30).toList();
+        
+        return Card(
+          elevation: 2,
+          margin: const EdgeInsets.only(bottom: 16),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: const [
+                    Icon(Icons.analytics, color: Color(0xFF1B2A4A)),
+                    SizedBox(width: 8),
+                    Text(
+                      'Class-Level Subject Gap Analysis',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Color(0xFF1B2A4A)),
+                    ),
+                  ],
+                ),
+                const Divider(),
+                if (warnings.isNotEmpty) ...[
+                  ...warnings.map((w) {
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFCEBEB),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.red[300]!),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('📊 ', style: TextStyle(fontSize: 16)),
+                          Expanded(
+                            child: Text(
+                              '${w['title']} — ${w['struggling_count']} of ${w['total_count']} students scored below 50%. This topic may need re-teaching.',
+                              style: const TextStyle(color: Color(0xFF791F1F), fontWeight: FontWeight.bold, fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                  const SizedBox(height: 12),
+                ],
+                const Text(
+                  'Struggling Students per Topic (%)',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.grey),
+                ),
+                const SizedBox(height: 8),
+                ...data.map((item) {
+                  double pct = item['struggling_pct'];
+                  Color barColor = pct >= 30 ? Colors.red : Colors.orange;
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6.0),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(item['title'], style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12)),
+                            Text('${pct.toStringAsFixed(0)}% struggling', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: barColor)),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            value: pct / 100,
+                            backgroundColor: Colors.grey[200],
+                            valueColor: AlwaysStoppedAnimation<Color>(barColor),
+                            minHeight: 8,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }).toList(),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildAssessmentsTab(BuildContext context, String lang) {
     final assessmentsAsync = ref.watch(assessmentsProvider);
 
@@ -348,74 +634,87 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         if (assessments.isEmpty) {
           return const Center(child: Text('No assessments logged yet. Tap "+" to create one.'));
         }
-        return ListView.builder(
-          padding: const EdgeInsets.all(12),
-          itemCount: assessments.length,
-          itemBuilder: (context, idx) {
-            final a = assessments[idx];
-            return FutureBuilder<List<Map<String, dynamic>>>(
-              future: ref.read(databaseProvider).then((db) => db.query('assessment_scores', where: 'assessment_id = ?', whereArgs: [a['assessment_id']])),
-              builder: (context, snapshot) {
-                double avg = 0.0;
-                List<Map<String, dynamic>> scores = snapshot.data ?? [];
-                if (scores.isNotEmpty) {
-                  double total = 0;
-                  for (var s in scores) {
-                    total += (s['marks_obtained'] as num).toDouble();
-                  }
-                  avg = total / scores.length;
-                }
-                
-                return Card(
-                  margin: const EdgeInsets.only(bottom: 12),
-                  child: ListTile(
-                    leading: CircleAvatar(
-                      backgroundColor: const Color(0xFF1B2A4A),
-                      child: Text(a['subject'][0], style: const TextStyle(color: Colors.white)),
-                    ),
-                    title: Text(a['title'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold)),
-                    subtitle: Text('${a['subject']} · Date: ${a['date_conducted']}'),
-                    trailing: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Text('Avg: ${avg.toStringAsFixed(1)}', style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF27500A))),
-                        Text('Max: ${a['total_marks'].toStringAsFixed(0)}', style: const TextStyle(fontSize: 10, color: Colors.grey)),
-                      ],
-                    ),
-                    onTap: () async {
-                      final db = await ref.read(databaseProvider);
-                      final allStudents = await db.query('students');
-                      if (!context.mounted) return;
-                      showDialog(
-                        context: context,
-                        builder: (ctx) => AlertDialog(
-                          title: Text('${a['title']} Breakdown'),
-                          content: SizedBox(
-                            width: double.maxFinite,
-                            child: ListView.builder(
-                              shrinkWrap: true,
-                              itemCount: scores.length,
-                              itemBuilder: (c, i) {
-                                final s = scores[i];
-                                final student = allStudents.firstWhere((st) => st['student_id'] == s['student_id'], orElse: () => {'name': 'Unknown'});
-                                return ListTile(
-                                  title: Text(student['name']?.toString() ?? 'Unknown'),
-                                  trailing: Text('${s['marks_obtained']} / ${a['total_marks']}', style: const TextStyle(fontWeight: FontWeight.bold)),
-                                );
-                              }
-                            ),
+        return FutureBuilder(
+          future: ref.read(databaseProvider),
+          builder: (context, dbSnapshot) {
+            if (!dbSnapshot.hasData) return const Center(child: CircularProgressIndicator());
+            final db = dbSnapshot.data!;
+            return ListView(
+              padding: const EdgeInsets.all(12),
+              children: [
+                _buildGapAnalysisCard(assessments, db),
+                const SizedBox(height: 8),
+                const Text(
+                  'Assessment History',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Color(0xFF1B2A4A)),
+                ),
+                const SizedBox(height: 8),
+                ...assessments.map((a) {
+                  return FutureBuilder<List<Map<String, dynamic>>>(
+                    future: db.query('assessment_scores', where: 'assessment_id = ?', whereArgs: [a['assessment_id']]),
+                    builder: (context, scoreSnapshot) {
+                      double avg = 0.0;
+                      List<Map<String, dynamic>> scores = scoreSnapshot.data ?? [];
+                      if (scores.isNotEmpty) {
+                        double total = 0;
+                        for (var s in scores) {
+                          total += (s['marks_obtained'] as num).toDouble();
+                        }
+                        avg = total / scores.length;
+                      }
+                      
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 12),
+                        child: ListTile(
+                          leading: CircleAvatar(
+                            backgroundColor: const Color(0xFF1B2A4A),
+                            child: Text(a['subject'][0], style: const TextStyle(color: Colors.white)),
                           ),
-                          actions: [
-                            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close'))
-                          ]
-                        )
+                          title: Text(a['title'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold)),
+                          subtitle: Text('${a['subject']} · Date: ${a['date_conducted']}'),
+                          trailing: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text('Avg: ${avg.toStringAsFixed(1)}', style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF27500A))),
+                              Text('Max: ${a['total_marks'].toStringAsFixed(0)}', style: const TextStyle(fontSize: 10, color: Colors.grey)),
+                            ],
+                          ),
+                          onTap: () async {
+                            final allStudents = await db.query('students');
+                            if (!context.mounted) return;
+                            showDialog(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: Text('${a['title']} Breakdown'),
+                                content: SizedBox(
+                                  width: double.maxFinite,
+                                  child: ListView.builder(
+                                    shrinkWrap: true,
+                                    itemCount: scores.length,
+                                    itemBuilder: (c, i) {
+                                      final s = scores[i];
+                                      final student = allStudents.firstWhere((st) => st['student_id'] == s['student_id'], orElse: () => {'name': 'Unknown'});
+                                      return ListTile(
+                                        title: Text(student['name']?.toString() ?? 'Unknown'),
+                                        trailing: Text('${s['marks_obtained']} / ${a['total_marks']}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                                      );
+                                    }
+                                  ),
+                                ),
+                                actions: [
+                                  TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close'))
+                                ]
+                              )
+                            );
+                          },
+                        ),
                       );
-                    },
-                  ),
-                );
-              }
+                    }
+                  );
+                }).toList(),
+              ],
             );
-          },
+          }
         );
       },
       loading: () => const Center(child: CircularProgressIndicator()),

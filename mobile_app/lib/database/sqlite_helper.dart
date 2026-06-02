@@ -319,7 +319,28 @@ class MockWebDatabase implements Database {
       {'observation_id': 'OB_3', 'student_id': 'S003', 'teacher_id': 'T001', 'date': daysAgo(5), 'tags': '["showed_improvement"]', 'free_text': '', 'subject': 'General', 'created_at': daysAgo(5)},
     ];
 
-    _data['recommendations'] = [];
+    _data['recommendations'] = [
+      {
+        'recommendation_id': 'rec_ravi_1',
+        'student_id': 'S001',
+        'activity_id': 'ACT_MATH_G3_NUMPLACE',
+        'generated_at': daysAgo(4),
+        'status': 'tried',
+        'outcome': null,
+        'teacher_note': null,
+        'tried_at': daysAgo(3),
+      },
+      {
+        'recommendation_id': 'rec_pooja_1',
+        'student_id': 'S002',
+        'activity_id': 'ACT_LIT_G1_PHONICS',
+        'generated_at': daysAgo(5),
+        'status': 'tried',
+        'outcome': null,
+        'teacher_note': null,
+        'tried_at': daysAgo(4),
+      }
+    ];
     _data['risk_scores'] = [];
     _data['sync_queue'] = [];
   }
@@ -338,6 +359,16 @@ class MockWebDatabase implements Database {
       if (where.contains('student_id = ?') && whereArgs != null && whereArgs.isNotEmpty) {
         final arg = whereArgs.first.toString();
         list = list.where((row) => row['student_id'] == arg).toList();
+      }
+      // Handle status = ? with whereArgs
+      if (where.contains('status = ?') && whereArgs != null && whereArgs.isNotEmpty) {
+        final arg = whereArgs.last.toString();
+        list = list.where((row) => row['status'] == arg).toList();
+      }
+      // Handle activity_id = ? with whereArgs
+      if (where.contains('activity_id = ?') && whereArgs != null && whereArgs.isNotEmpty) {
+        final arg = whereArgs.first.toString();
+        list = list.where((row) => row['activity_id'] == arg).toList();
       }
       // Handle assessment_id = ? with whereArgs
       if (where.contains('assessment_id = ?') && whereArgs != null && whereArgs.isNotEmpty) {
@@ -486,6 +517,27 @@ class MockWebDatabase implements Database {
 
   @override
   Future<int> update(String table, Map<String, Object?> values, {String? where, List<Object?>? whereArgs, ConflictAlgorithm? conflictAlgorithm}) async {
+    if (_data[table] != null) {
+      if (where != null && whereArgs != null && whereArgs.isNotEmpty) {
+        final argVal = whereArgs.first.toString();
+        String matchKey = '';
+        if (where.contains('recommendation_id = ?')) {
+          matchKey = 'recommendation_id';
+        } else if (where.contains('student_id = ?')) {
+          matchKey = 'student_id';
+        }
+        
+        if (matchKey.isNotEmpty) {
+          for (var row in _data[table]!) {
+            if (row[matchKey]?.toString() == argVal) {
+              values.forEach((k, v) {
+                row[k] = v;
+              });
+            }
+          }
+        }
+      }
+    }
     return 1;
   }
 

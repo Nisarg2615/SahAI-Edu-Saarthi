@@ -126,6 +126,16 @@ class _StudentProfileScreenState extends ConsumerState<StudentProfileScreen> {
       }
 
       // AI Recommendation Hardcoded Logic (Task 3)
+      final List<Map<String, dynamic>> loggedRecs = await db.query(
+        'recommendations',
+        where: 'student_id = ?',
+        whereArgs: [widget.studentId],
+      );
+      final Set<String> triedOrResolvedActivities = loggedRecs
+          .where((r) => r['status'] == 'tried' || r['status'] == 'resolved' || r['status'] == 'partially_resolved')
+          .map((r) => r['activity_id']?.toString() ?? '')
+          .toSet();
+
       dynamicRecommendations.clear();
       
       bool hasMathStruggle = gaps.contains('struggling_with_numbers');
@@ -139,7 +149,7 @@ class _StudentProfileScreenState extends ConsumerState<StudentProfileScreen> {
         }
       }
       
-      if (hasMathStruggle) {
+      if (hasMathStruggle && !triedOrResolvedActivities.contains('HARDCODED_MATH')) {
         dynamicRecommendations.add({
           'activity_id': 'HARDCODED_MATH',
           'title': 'Number sense activity',
@@ -147,7 +157,15 @@ class _StudentProfileScreenState extends ConsumerState<StudentProfileScreen> {
           'subject': 'Mathematics',
           'resource_needed': 'abacus or 10 beads'
         });
-      } else if (gaps.contains('not_participating') || gaps.contains('needs_extra_help')) {
+      } else if (hasMathStruggle && triedOrResolvedActivities.contains('HARDCODED_MATH')) {
+        dynamicRecommendations.add({
+          'activity_id': 'HARDCODED_MATH_NEXT',
+          'title': 'Number line jumps (addition/subtraction)',
+          'description': 'Draw a 0-20 number line on the floor. Have the student jump forward or backward to solve basic word problems.',
+          'subject': 'Mathematics',
+          'resource_needed': 'Chalk / floor space'
+        });
+      } else if ((gaps.contains('not_participating') || gaps.contains('needs_extra_help')) && !triedOrResolvedActivities.contains('HARDCODED_HELP')) {
         dynamicRecommendations.add({
           'activity_id': 'HARDCODED_HELP',
           'title': 'One-on-one check-in',
@@ -200,62 +218,16 @@ class _StudentProfileScreenState extends ConsumerState<StudentProfileScreen> {
   }
 
   Future<void> _logInterventionOutcome(String activityId, String title) async {
-    String? selectedOutcome;
-    final textController = TextEditingController();
-
-    await showDialog(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text('Log Intervention: $title'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text('How helpful was this intervention?'),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                decoration: const InputDecoration(border: OutlineInputBorder(), labelText: 'Outcome'),
-                items: const [
-                  DropdownMenuItem(value: 'helped', child: Text('Helped Significantly')),
-                  DropdownMenuItem(value: 'partly', child: Text('Helped Partly')),
-                  DropdownMenuItem(value: 'did_not_help', child: Text('Did Not Help')),
-                ],
-                onChanged: (val) => selectedOutcome = val,
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: textController,
-                decoration: const InputDecoration(border: OutlineInputBorder(), labelText: 'Teacher Note (Optional)'),
-              )
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
-            ElevatedButton(
-              onPressed: () {
-                if (selectedOutcome != null) {
-                  Navigator.pop(context);
-                }
-              },
-              child: const Text('Log'),
-            )
-          ],
-        );
-      }
-    );
-
-    if (selectedOutcome == null) return;
-
     final db = await ref.read(databaseProvider);
-    final recommendationId = Uuid().v4();
+    final recommendationId = const Uuid().v4();
     final record = {
       'recommendation_id': recommendationId,
       'student_id': widget.studentId,
       'activity_id': activityId,
       'generated_at': DateTime.now().toIso8601String(),
       'status': 'tried',
-      'outcome': selectedOutcome,
-      'teacher_note': textController.text.trim(),
+      'outcome': null,
+      'teacher_note': '',
       'tried_at': DateTime.now().toIso8601String()
     };
 
@@ -263,7 +235,7 @@ class _StudentProfileScreenState extends ConsumerState<StudentProfileScreen> {
 
     // Sync queue record
     await db.insert('sync_queue', {
-      'sync_id': Uuid().v4(),
+      'sync_id': const Uuid().v4(),
       'table_name': 'recommendations',
       'record_id': recommendationId,
       'operation': 'INSERT',
@@ -272,7 +244,7 @@ class _StudentProfileScreenState extends ConsumerState<StudentProfileScreen> {
     });
 
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Logged intervention outcome: $selectedOutcome')));
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Intervention marked as tried. Follow-up will appear in 3 days.')));
   }
 
   @override
